@@ -1,5 +1,6 @@
 // Receives a CSV path over HTTP and sends back the location of the backup.
-// If the source file is missing, it sends an error and waits for the next request.
+// If the request is invalid or the source file is missing, it sends an error
+// and waits for the next request.
 #include "backup.h"
 #include "third_party/httplib.h"
 #include "third_party/json.hpp"
@@ -10,32 +11,56 @@
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
+bool has_source_path(const json& input)
+{
+    return input.is_object() && input.contains("source_path") &&
+           input.at("source_path").is_string();
+}
+
+void send_error(httplib::Response& response, int status, const std::string& message)
+{
+    json result = {{"success", false}, {"error", message}};
+
+    response.status = status;
+    response.set_content(result.dump(), "application/json");
+}
+
 void handle_backup(const httplib::Request& request, httplib::Response& response)
 {
-    json input = json::parse(request.body);
+    json input = json::parse(request.body, nullptr, false);
+
+    if (!has_source_path(input))
+    {
+        send_error(response, 400, "Request body must be JSON with a string source_path");
+        return;
+    }
+
     fs::path source_path = input.at("source_path").get<std::string>();
-    json result;
 
     if (!fs::exists(source_path))
     {
-        response.status = 404;
-        result = {
-            {"success", false},
-            {"error", "Source file not found: " + source_path.string()}
-        };
+        send_error(response, 404, "Source file not found: " + source_path.string());
+        return;
     }
-    else
+
+    if (!fs::is_regular_file(source_path))
+    {
+        send_error(response, 400, "Source is not a file: " + source_path.string());
+        return;
+    }
+
+    try
     {
         fs::path backup_path = create_backup(source_path);
+        json result = {{"success", true}, {"backup_path", backup_path.string()}};
 
         response.status = 201;
-        result = {
-            {"success", true},
-            {"backup_path", backup_path.string()}
-        };
+        response.set_content(result.dump(), "application/json");
     }
-
-    response.set_content(result.dump(), "application/json");
+    catch (const fs::filesystem_error& error)
+    {
+        send_error(response, 500, std::string("Could not create backup: ") + error.what());
+    }
 }
 
 int main()
